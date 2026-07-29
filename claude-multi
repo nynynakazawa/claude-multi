@@ -1,0 +1,570 @@
+#!/usr/bin/env bash
+#
+# claude-multi — Claude Code CLI を複数アカウントで併用するためのツール
+#
+# ■ 何を解決するのか
+#   Claude Code CLI の認証は既定で 1 つしかない。macOS では Keychain の
+#   "Claude Code-credentials" に入っており、ログインし直すと前のアカウントは失われる。
+#   仕事用・個人用・クライアント用を行き来するたびに再ログインが必要になる。
+#
+#   Claude Code は CLAUDE_CONFIG_DIR で設定ディレクトリを切り替えられ、
+#   **Keychain のエントリ名も設定ディレクトリの sha256 で名前空間が分かれる**。
+#   つまり CLAUDE_CONFIG_DIR を分ければ認証も完全に独立する。
+#   claude-multi はその切り替えを済ませた透過ラッパーを生成する。
+#
+#   なお Claude デスクトップアプリは元から別ストア（Keychain の "Claude Safe Storage"）
+#   なので CLI と独立している。このツールが分けるのは CLI 側の複数アカウント。
+#
+# ■ 重要な落とし穴
+#   CLAUDE_CONFIG_DIR を既定値と同じ ~/.claude に「明示設定」すると、
+#   未設定のときとは別の Keychain 名前空間になり未ログイン扱いになる。
+#   そのため既定アカウントの状態を見るときは、必ず変数を unset して実行する。
+#
+# ■ インストール（コマンド 1 つ）
+#   curl -fsSL https://raw.githubusercontent.com/nynynakazawa/claude-multi/main/claude-multi \
+#     -o /tmp/claude-multi && bash /tmp/claude-multi add claudeb
+#
+# ■ 使い方
+#   claude-multi all                登録済みコマンドとログイン状態の一覧
+#   claude-multi add claudec        2 つ目、3 つ目…と好きな名前で追加できる
+#   claude-multi delete claudeb     コマンドと専用設定ディレクトリを綺麗に撤去
+#   claudeb                         そのアカウントで Claude Code を起動（引数は透過）
+#
+# ■ 配布について
+#   このファイル 1 つで完結する。どこかに置いて `bash claude-multi add <名前>` を実行すれば、
+#   自分自身を ~/bin にコピーし、PATH をシェル設定に追記し、反映まで済ませる。
+#   対応シェル: zsh / bash（macOS・Linux）
+#
+# https://github.com/nynynakazawa/claude-multi
+# MIT License
+
+set -euo pipefail
+
+# ---------------------------------------------------------------- 設定値
+
+CORE_NAME="claude-multi"
+MAIN_HOME="${HOME}/.claude"                                  # 既定アカウントの設定ディレクトリ
+ROOT="${CLAUDE_MULTI_ROOT:-${HOME}/.claude-homes}"           # 追加アカウントの置き場
+BIN_DIR="${CLAUDE_MULTI_BIN:-${HOME}/bin}"                   # コマンドの設置先
+CORE_PATH="${BIN_DIR}/${CORE_NAME}"
+SENTINEL=".multi-authed"                                     # ログイン済みマーカー
+
+# 追加アカウントでも共有したい設定。symlink なので片方を編集すれば全部に効く。
+# WHY: これらは「アカウントの持ち物」ではなく「使う人の持ち物」なので共有してよい。
+#      逆に projects/ sessions/ history.jsonl などは会話履歴そのものなので共有しない。
+SHARED_LINKS="CLAUDE.md commands agents skills"
+
+# PATH 追記をあとから正確に取り消せるようにマーカーで囲む
+MARK_BEGIN="# >>> claude-multi PATH >>>"
+MARK_END="# <<< claude-multi PATH <<<"
+
+RESERVED_NAMES="claude ${CORE_NAME}"
+
+# ---------------------------------------------------------------- 表示
+
+if [ -t 1 ]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RESET=$'\033[0m'
+else
+  BOLD=""; DIM=""; RED=""; GREEN=""; YELLOW=""; RESET=""
+fi
+info() { printf '%s\n' "${BOLD}==>${RESET} $*"; }
+ok()   { printf '%s\n' "${GREEN}OK${RESET} $*"; }
+warn() { printf '%s\n' "${YELLOW}警告:${RESET} $*" >&2; }
+die()  { printf '%s\n' "${RED}エラー:${RESET} $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- 共通ユーティリティ
+
+abspath() {
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -q "$1" 2>/dev/null || printf '%s\n' "${1%/}"
+  else
+    printf '%s\n' "${1%/}"
+  fi
+}
+
+home_of() { printf '%s\n' "${ROOT}/$1"; }
+
+path_contains() {
+  case ":${PATH}:" in *":$1:"*) return 0 ;; *) return 1 ;; esac
+}
+
+confirm() {
+  [ "${ASSUME_YES:-0}" = "1" ] && return 0
+  [ -t 0 ] || die "対話端末ではありません。確認を省略するには --yes を付けてください。"
+  printf '%s' "${BOLD}$1${RESET} [y/N]: "
+  local ans; read -r ans
+  case "$ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+preflight() {
+  command -v claude >/dev/null 2>&1 || die "claude が PATH にありません。先に Claude Code を入れてください。"
+
+  # WHY: これらがあると Claude Code は保存済み資格情報より環境変数を優先する。
+  #      専用ディレクトリでログインしても効かないので、症状が出る前に警告する。
+  local v val
+  for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
+    eval "val=\${$v:-}"
+    if [ -n "$val" ]; then
+      warn "$v が設定されています。Claude Code は保存済みの認証よりこちらを優先するため、"
+      warn "  追加アカウントのログインが無視されます。'unset $v' してから使ってください。"
+    fi
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------- 認証状態の取得
+
+# 引数なし: 既定アカウント（CLAUDE_CONFIG_DIR を必ず unset して実行する）
+# 引数あり: そのディレクトリのアカウント
+#
+# WHY: CLAUDE_CONFIG_DIR を ~/.claude に「明示設定」すると、未設定のときとは
+#      別の Keychain 名前空間（sha256 サフィックス付き）になり未ログイン扱いになる。
+#      既定アカウントを見るときは変数を消して呼ばなければならない。
+auth_json() {
+  if [ $# -eq 0 ]; then
+    ( unset CLAUDE_CONFIG_DIR; claude auth status --json 2>&1 ) || true
+  else
+    [ -d "$1" ] || { printf '%s\n' '{"loggedIn": false, "notSetUp": true}'; return 0; }
+    ( CLAUDE_CONFIG_DIR="$1" claude auth status --json 2>&1 ) || true
+  fi
+}
+
+json_field() {
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -1
+}
+
+# 人が読める 1 行にまとめる
+status_line() {
+  local json email sub
+  json="$(auth_json ${1+"$1"})"
+  case "$json" in
+    *'"notSetUp"'*)      printf '%s\n' "未セットアップ"; return 0 ;;
+    *'"loggedIn": true'*|*'"loggedIn":true'*) ;;
+    *)                   printf '%s\n' "未ログイン"; return 0 ;;
+  esac
+  email="$(json_field "$json" email)"
+  sub="$(json_field "$json" subscriptionType)"
+  [ -z "$sub" ] && sub="$(json_field "$json" authMethod)"
+  printf '%s\n' "ログイン済み  ${email:-（メール不明）}${sub:+  (${sub})}"
+}
+
+# 既定アカウントの識別子。ログイン前後の比較に使う。
+main_identity() { json_field "$(auth_json)" email; }
+
+# ---------------------------------------------------------------- 一覧
+
+registered_names() {
+  [ -d "$ROOT" ] || return 0
+  local d
+  for d in "$ROOT"/*/; do
+    [ -d "$d" ] || continue
+    basename "$d"
+  done
+  return 0
+}
+
+print_all() {
+  local found=0 name home mark
+  printf '\n  %s\n' "${BOLD}Claude Code アカウントの割り当て${RESET}"
+  printf '  %s\n' "${DIM}--------------------------------------------------------------${RESET}"
+  printf '  %s\n' "${BOLD}既定（素の claude）${RESET}"
+  printf '    %s\n' "${DIM}${MAIN_HOME}${RESET}"
+  printf '    %s\n' "$(status_line)"
+
+  for name in $(registered_names); do
+    found=1
+    home="$(home_of "$name")"
+    if [ -e "${BIN_DIR}/${name}" ]; then mark=""; else mark=" ${RED}(コマンド未設置)${RESET}"; fi
+    printf '\n  %s\n' "${BOLD}${name}${RESET}${mark}"
+    printf '    %s\n' "${DIM}${home}${RESET}"
+    printf '    %s\n' "$(status_line "$home")"
+  done
+  if [ "$found" = "0" ]; then
+    printf '\n  %s\n' "${DIM}追加アカウントはまだありません（${CORE_NAME} add <名前> で作成）${RESET}"
+  fi
+  printf '\n'
+  return 0
+}
+
+# ---------------------------------------------------------------- PATH の面倒を見る
+
+rc_file() {
+  local sh; sh="$(basename "${SHELL:-/bin/zsh}")"
+  case "$sh" in
+    zsh)  printf '%s\n' "${HOME}/.zshrc" ;;
+    bash) if [ "$(uname -s)" = "Darwin" ] && [ -f "${HOME}/.bash_profile" ]; then
+            printf '%s\n' "${HOME}/.bash_profile"
+          else
+            printf '%s\n' "${HOME}/.bashrc"
+          fi ;;
+    *)    printf '%s\n' "" ;;
+  esac
+}
+
+rc_has_block() { [ -f "$1" ] && grep -qF "$MARK_BEGIN" "$1"; }
+
+ensure_path_entry() {
+  local rc; rc="$(rc_file)"
+  if path_contains "$BIN_DIR"; then return 0; fi
+  if [ -z "$rc" ]; then
+    warn "対応していないシェル (${SHELL:-不明}) です。以下を手動で設定してください:"
+    warn "  export PATH=\"${BIN_DIR}:\$PATH\""
+    return 0
+  fi
+  if rc_has_block "$rc"; then return 0; fi
+  {
+    printf '\n%s\n' "$MARK_BEGIN"
+    printf '%s\n' "export PATH=\"${BIN_DIR}:\$PATH\"  # ${CORE_NAME} が追記（delete で除去）"
+    printf '%s\n' "$MARK_END"
+  } >> "$rc"
+  info "PATH を追記: ${rc}"
+  return 0
+}
+
+remove_path_entry() {
+  local rc tmp; rc="$(rc_file)"
+  if [ -z "$rc" ] || [ ! -f "$rc" ]; then return 0; fi
+  if ! rc_has_block "$rc"; then return 0; fi
+  tmp="$(mktemp)"
+  awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
+    $0 == b { skip = 1 }
+    skip != 1 { print }
+    $0 == e { skip = 0 }
+  ' "$rc" > "$tmp"
+  cat "$tmp" > "$rc"
+  rm -f "$tmp"
+  info "PATH の追記を除去: ${rc}"
+  return 0
+}
+
+install_core() {
+  local src; src="$(abspath "${BASH_SOURCE[0]}")"
+  mkdir -p "$BIN_DIR"
+  if [ "$src" != "$(abspath "$CORE_PATH")" ]; then
+    cp "$src" "$CORE_PATH"
+    chmod 755 "$CORE_PATH"
+    info "本体を設置: ${CORE_PATH}"
+  fi
+  return 0
+}
+
+# PATH 反映。子プロセスから親シェルは変えられないので、新しいログインシェルに置き換える。
+refresh_shell() {
+  local name="$1"
+  hash -r 2>/dev/null || true
+  if command -v "$name" >/dev/null 2>&1; then return 0; fi
+  if [ "${NO_EXEC:-0}" = "1" ] || [ ! -t 0 ]; then
+    warn "PATH を反映するには新しいターミナルを開くか、次を実行してください: exec ${SHELL:-zsh} -l"
+    return 0
+  fi
+  info "PATH を反映するため新しいシェルを起動します（${BOLD}exit${RESET} で元のシェルに戻れます）"
+  exec "${SHELL:-/bin/zsh}" -l
+}
+
+# ---------------------------------------------------------------- 追加
+
+validate_name() {
+  local name="$1" r
+  [ -n "$name" ] || die "コマンド名を指定してください。例: ${CORE_NAME} add claudeb"
+  case "$name" in
+    *[!A-Za-z0-9_.-]*) die "コマンド名に使えない文字が含まれています: ${name}" ;;
+    -*)                die "コマンド名をハイフンで始めることはできません: ${name}" ;;
+  esac
+  for r in $RESERVED_NAMES; do
+    if [ "$name" = "$r" ]; then
+      die "'${name}' は予約語です。別の名前にしてください（例: claudeb, claudec）。"
+    fi
+  done
+  return 0
+}
+
+is_our_wrapper() {
+  [ -L "$1" ] || return 1
+  [ "$(abspath "$1")" = "$(abspath "$CORE_PATH")" ]
+}
+
+setup_home() {
+  local home="$1" name src dst
+  for name in $SHARED_LINKS; do
+    src="${MAIN_HOME}/${name}"; dst="${home}/${name}"
+    [ -e "$src" ] || continue
+    if [ -e "$dst" ] || [ -L "$dst" ]; then continue; fi
+    ln -s "$src" "$dst"
+    info "共有リンク: ${name} ${DIM}-> ${src}${RESET}"
+  done
+
+  # WHY: settings.json は権限許可リストなどアカウント固有の状態が育つ。
+  #      symlink にすると片方で許可した操作がもう片方でも許可されるため、
+  #      初回だけコピーして以後は独立させる。
+  if [ ! -f "${home}/settings.json" ] && [ -f "${MAIN_HOME}/settings.json" ]; then
+    cp "${MAIN_HOME}/settings.json" "${home}/settings.json"
+    chmod 600 "${home}/settings.json"
+    info "settings.json をコピー（以後このアカウント側で独立して育ちます）"
+  fi
+  return 0
+}
+
+do_login() {
+  local home="$1"; shift
+  local before after
+  # WHY: 「既定アカウントを壊していない」を主張ではなく実測で示す
+  before="$(main_identity)"
+
+  info "ブラウザが開きます。${BOLD}このコマンド用のアカウント${RESET}でサインインしてください。"
+  info "${DIM}設定ディレクトリ: ${home}（既定の ~/.claude には触りません）${RESET}"
+  CLAUDE_CONFIG_DIR="$home" claude auth login ${1+"$@"}
+
+  after="$(main_identity)"
+  if [ "$before" != "$after" ]; then
+    warn "既定アカウントが ${before:-なし} から ${after:-なし} に変わりました。想定外です。"
+  else
+    ok "既定アカウント（${before:-未ログイン}）は変更されていません。"
+  fi
+  : > "${home}/${SENTINEL}"
+  return 0
+}
+
+ensure_home() {
+  local home="$1"
+  if [ ! -d "$home" ]; then
+    mkdir -p "$home"
+    chmod 700 "$home"
+    info "専用の設定ディレクトリを作成: ${home}"
+  fi
+  setup_home "$home"
+}
+
+cmd_add() {
+  local name="${1:-}" home existing
+  validate_name "$name"
+  preflight
+
+  # まず現状を見せる
+  print_all
+
+  home="$(home_of "$name")"
+
+  # --- 名前の衝突チェック ---------------------------------------------
+  existing="$(command -v "$name" 2>/dev/null || true)"
+  if [ -n "$existing" ]; then
+    if is_our_wrapper "$existing"; then
+      die "'${name}' は既に ${CORE_NAME} で作成済みです（${existing}）。
+     作り直すなら先に ${BOLD}${CORE_NAME} delete ${name}${RESET} を実行してください。"
+    fi
+    die "コマンド名 '${name}' は既に使われています: ${existing}
+     別の名前を指定してください（例: claudec, clauded）。"
+  fi
+  if [ -e "${BIN_DIR}/${name}" ]; then
+    die "${BIN_DIR}/${name} が既に存在します。別の名前を指定してください。"
+  fi
+  if [ -d "$home" ]; then
+    die "設定ディレクトリ ${home} が既に存在します。
+     残骸なら ${CORE_NAME} delete ${name} で撤去するか、別の名前を指定してください。"
+  fi
+
+  # --- 設置 -----------------------------------------------------------
+  install_core
+  ln -s "$CORE_PATH" "${BIN_DIR}/${name}"
+  info "コマンドを作成: ${BIN_DIR}/${name}"
+  ensure_home "$home"
+  ensure_path_entry
+
+  # --- ログイン -------------------------------------------------------
+  if [ "${NO_LOGIN:-0}" != "1" ]; then
+    do_login "$home" ${LOGIN_OPTS:+$LOGIN_OPTS}
+  fi
+
+  printf '\n'
+  ok "'${name}' の準備ができました。"
+  printf '   %s\n' "使い方: ${BOLD}${name}${RESET} / ${BOLD}${name} -p \"…\"${RESET}"
+  printf '   %s\n' "管理  : ${BOLD}${CORE_NAME} all${RESET} / ${BOLD}${CORE_NAME} delete ${name}${RESET}"
+  refresh_shell "$name"
+}
+
+# ---------------------------------------------------------------- 削除
+
+cmd_delete() {
+  local name="${1:-}" home link
+  [ -n "$name" ] || die "削除するコマンド名を指定してください。例: ${CORE_NAME} delete claudeb"
+  home="$(home_of "$name")"
+  link="${BIN_DIR}/${name}"
+
+  if [ ! -e "$link" ] && [ ! -d "$home" ]; then
+    die "'${name}' は登録されていません。${CORE_NAME} all で確認してください。"
+  fi
+
+  printf '\n  %s\n' "${BOLD}以下を削除します${RESET}"
+  [ -e "$link" ] && printf '    - コマンド          %s\n' "$link" || true
+  [ -d "$home" ] && printf '    - 設定ディレクトリ  %s %s\n' "$home" "${DIM}(会話履歴・設定を含む)${RESET}" || true
+  printf '    - %s\n' "このアカウントのログインセッションと Keychain エントリ"
+  printf '\n  %s\n\n' "${DIM}既定アカウント (${MAIN_HOME}) には一切触れません。${RESET}"
+
+  if ! confirm "本当に削除しますか?"; then
+    info "中止しました。"
+    return 0
+  fi
+
+  # WHY: ディレクトリを消すだけでは Keychain のエントリとサーバー側の
+  #      セッションが残る。先に正規のログアウトを通す。
+  if [ -d "$home" ]; then
+    CLAUDE_CONFIG_DIR="$home" claude auth logout >/dev/null 2>&1 || true
+    info "ログアウトしました（Keychain エントリも削除）。"
+  fi
+
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    rm -f "$link"
+    info "コマンドを削除: ${link}"
+  fi
+
+  if [ -d "$home" ]; then
+    # 安全確認: 消してよいのは ROOT 配下だけ
+    case "$(abspath "$home")" in
+      "$(abspath "$ROOT")"/*) rm -rf "$home"; info "設定ディレクトリを削除: ${home}" ;;
+      *) die "想定外のパスのため削除を中止しました: ${home}" ;;
+    esac
+  fi
+
+  # --- 残りが無ければ周辺も片付ける -----------------------------------
+  if [ -z "$(registered_names)" ]; then
+    info "追加アカウントが無くなったため、周辺も片付けます。"
+    rmdir "$ROOT" 2>/dev/null || true
+    remove_path_entry
+    if [ -f "$CORE_PATH" ]; then
+      rm -f "$CORE_PATH"
+      info "本体を削除: ${CORE_PATH}"
+    fi
+    ok "完全に撤去しました。既定アカウントの認証はそのままです。"
+    printf '   %s\n' "${DIM}PATH の変更を今のシェルに反映するには: exec ${SHELL:-zsh} -l${RESET}"
+  else
+    ok "'${name}' を削除しました。"
+    print_all
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- その他の管理コマンド
+
+require_registered() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "コマンド名を指定してください。${CORE_NAME} all で一覧を確認できます。"
+  [ -d "$(home_of "$name")" ] || die "'${name}' は登録されていません。${CORE_NAME} all で確認してください。"
+  return 0
+}
+
+cmd_login() {
+  local name="${1:-}"
+  require_registered "$name"
+  ensure_home "$(home_of "$name")"
+  do_login "$(home_of "$name")" ${LOGIN_OPTS:+$LOGIN_OPTS}
+}
+
+cmd_logout() {
+  local name="${1:-}" home
+  require_registered "$name"
+  home="$(home_of "$name")"
+  CLAUDE_CONFIG_DIR="$home" claude auth logout
+  rm -f "${home}/${SENTINEL}"
+  ok "'${name}' だけログアウトしました。既定アカウントは無傷です。"
+}
+
+cmd_which() {
+  local name="${1:-}"
+  require_registered "$name"
+  printf '%s\n' "$(home_of "$name")"
+}
+
+# ---------------------------------------------------------------- ヘルプ
+
+usage() {
+  cat <<EOF
+${BOLD}${CORE_NAME}${RESET} — Claude Code CLI を複数アカウントで併用する
+
+${BOLD}管理コマンド${RESET}
+  ${BOLD}${CORE_NAME} all${RESET}                 登録済みコマンドとログイン状態の一覧
+  ${BOLD}${CORE_NAME} add <名前>${RESET}          アカウント用コマンドを作成しブラウザ認証を起動
+                                 例: add claudeb / add claudec / add clauded
+  ${BOLD}${CORE_NAME} delete <名前>${RESET}       コマンド・設定ディレクトリ・PATH 追記を撤去
+  ${BOLD}${CORE_NAME} login <名前>${RESET}        そのアカウントでログインし直す
+  ${BOLD}${CORE_NAME} logout <名前>${RESET}       そのアカウントだけログアウト
+  ${BOLD}${CORE_NAME} which <名前>${RESET}        そのアカウントの CLAUDE_CONFIG_DIR を表示
+  ${BOLD}${CORE_NAME} help${RESET}                このヘルプ
+
+${BOLD}オプション${RESET}（管理コマンドに付けられる。位置は任意）
+  ${BOLD}--yes${RESET}        delete の確認プロンプトを省略する
+  ${BOLD}--no-login${RESET}   add でブラウザ認証を行わない（あとで login で認証する）
+  ${BOLD}--console${RESET}    Claude サブスクではなく Anthropic Console（従量課金）で認証する
+  ${BOLD}--sso${RESET}        SSO ログインフローを強制する
+  ${BOLD}--no-exec${RESET}    add の最後にシェルを起動し直さない
+
+${BOLD}作成したコマンド${RESET}（例: claudeb）
+  ${BOLD}claudeb${RESET}                そのアカウントで Claude Code を起動
+  ${BOLD}claudeb -p "…"${RESET}         引数はすべて claude にそのまま渡る
+  ${BOLD}claudeb --resume${RESET}       claude のサブコマンド・オプションは全部使える
+  ${DIM}管理操作は持たない。追加・削除・一覧は ${CORE_NAME} 側で行う。${RESET}
+
+${BOLD}環境変数${RESET}
+  ${BOLD}CLAUDE_MULTI_BIN${RESET}    コマンドの設置先          (既定 ~/bin)
+  ${BOLD}CLAUDE_MULTI_ROOT${RESET}   設定ディレクトリの置き場  (既定 ~/.claude-homes)
+
+${BOLD}仕組み${RESET}
+  各コマンドは CLAUDE_CONFIG_DIR=~/.claude-homes/<名前> を差し替えて claude を exec する。
+  Claude Code は Keychain のエントリ名を設定ディレクトリの sha256 で名前空間化するため、
+  認証が完全に独立する。既定の ~/.claude はどのコマンドからも触られない。
+  CLAUDE.md / commands / agents / skills は symlink で共有し、settings.json は初回コピー。
+EOF
+}
+
+# ---------------------------------------------------------------- 入口
+
+# 共通オプションを先に抜き取る（位置に依存させない）
+ASSUME_YES=0; NO_LOGIN=0; NO_EXEC=0; LOGIN_OPTS=""
+NEW_ARGS=()
+for a in ${1+"$@"}; do
+  case "$a" in
+    --yes|-y)   ASSUME_YES=1 ;;
+    --no-login) NO_LOGIN=1 ;;
+    --no-exec)  NO_EXEC=1 ;;
+    --console)  LOGIN_OPTS="${LOGIN_OPTS} --console" ;;
+    --sso)      LOGIN_OPTS="${LOGIN_OPTS} --sso" ;;
+    *)          NEW_ARGS[${#NEW_ARGS[@]}]="$a" ;;
+  esac
+done
+
+SELF="$(basename "$0")"
+
+if [ "$SELF" = "$CORE_NAME" ]; then
+  # ---------------- 管理コマンドとして呼ばれた ----------------
+  set -- ${NEW_ARGS[@]+"${NEW_ARGS[@]}"}
+  case "${1:-}" in
+    all|list|ls)      preflight; print_all ;;
+    add)              shift; cmd_add "${1:-}" ;;
+    delete|remove|rm) shift; preflight; cmd_delete "${1:-}" ;;
+    login)            shift; preflight; cmd_login "${1:-}" ;;
+    logout)           shift; preflight; cmd_logout "${1:-}" ;;
+    which)            shift; cmd_which "${1:-}" ;;
+    help|-h|--help|"") usage ;;
+    *) die "不明なコマンド: $1
+     使えるのは all / add / delete / login / logout / which / help です（${CORE_NAME} help）。" ;;
+  esac
+  exit 0
+fi
+
+# ---------------- 生成されたラッパーとして呼ばれた ----------------
+# WHY: ここでは独自オプションを一切解釈しない。引数は丸ごと claude に渡す。
+#      管理操作を claude-multi 側に寄せることで、claude 本体のオプションと衝突しない。
+HOME_DIR="$(home_of "$SELF")"
+
+if [ ! -d "$HOME_DIR" ]; then
+  preflight
+  ensure_home "$HOME_DIR" >/dev/null
+fi
+# WHY: 認証確認は毎回やると数百 ms 遅くなるので、未認証マーカーがあるときだけ行う。
+if [ ! -f "${HOME_DIR}/${SENTINEL}" ]; then
+  preflight
+  case "$(status_line "$HOME_DIR")" in
+    ログイン済み*) : > "${HOME_DIR}/${SENTINEL}" ;;
+    *)             do_login "$HOME_DIR" ;;
+  esac
+fi
+
+exec env CLAUDE_CONFIG_DIR="$HOME_DIR" claude ${1+"$@"}
