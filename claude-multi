@@ -84,10 +84,6 @@ abspath() {
 
 home_of() { printf '%s\n' "${ROOT}/$1"; }
 
-path_contains() {
-  case ":${PATH}:" in *":$1:"*) return 0 ;; *) return 1 ;; esac
-}
-
 confirm() {
   [ "${ASSUME_YES:-0}" = "1" ] && return 0
   [ -t 0 ] || die "対話端末ではありません。確認を省略するには --yes を付けてください。"
@@ -203,15 +199,26 @@ rc_file() {
 
 rc_has_block() { [ -f "$1" ] && grep -qF "$MARK_BEGIN" "$1"; }
 
+# rc ファイル自身が BIN_DIR を PATH に足しているか
+# WHY: 「今のシェルの PATH に入っているか」で判定してはいけない。一時的な export や
+#      親プロセスから引き継いだ PATH でも真になり、rc に何も書かないまま完了してしまう。
+#      その場では動くが、新しいターミナルでは command not found になる。
+#      永続化されているかを判断できるのは rc ファイルの中身だけ。
+rc_adds_bin_dir() {
+  local rc="$1"
+  [ -f "$rc" ] || return 1
+  grep -E '^[^#]*PATH' "$rc" | grep -qF -e "$BIN_DIR" -e "~${BIN_DIR#$HOME}" -e "\$HOME${BIN_DIR#$HOME}"
+}
+
 ensure_path_entry() {
   local rc; rc="$(rc_file)"
-  if path_contains "$BIN_DIR"; then return 0; fi
   if [ -z "$rc" ]; then
     warn "対応していないシェル (${SHELL:-不明}) です。以下を手動で設定してください:"
     warn "  export PATH=\"${BIN_DIR}:\$PATH\""
     return 0
   fi
   if rc_has_block "$rc"; then return 0; fi
+  if rc_adds_bin_dir "$rc"; then return 0; fi
   {
     printf '\n%s\n' "$MARK_BEGIN"
     printf '%s\n' "export PATH=\"${BIN_DIR}:\$PATH\"  # ${CORE_NAME} が追記（delete で除去）"
@@ -225,6 +232,14 @@ remove_path_entry() {
   local rc tmp; rc="$(rc_file)"
   if [ -z "$rc" ] || [ ! -f "$rc" ]; then return 0; fi
   if ! rc_has_block "$rc"; then return 0; fi
+
+  # WHY: BIN_DIR にユーザーの他のスクリプトが残っているなら PATH は消せない。
+  #      自分の後片付けで、無関係な道具まで動かなくしてはいけない。
+  if [ -n "$(ls -A "$BIN_DIR" 2>/dev/null)" ]; then
+    info "${BIN_DIR} に他のファイルが残っているため、PATH の追記は残します。"
+    return 0
+  fi
+
   tmp="$(mktemp)"
   awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
     $0 == b { skip = 1 }
@@ -428,11 +443,12 @@ cmd_delete() {
   if [ -z "$(registered_names)" ]; then
     info "追加アカウントが無くなったため、周辺も片付けます。"
     rmdir "$ROOT" 2>/dev/null || true
-    remove_path_entry
+    # WHY: 本体を先に消す。BIN_DIR が空になったかどうかで PATH を残すか決めるため。
     if [ -f "$CORE_PATH" ]; then
       rm -f "$CORE_PATH"
       info "本体を削除: ${CORE_PATH}"
     fi
+    remove_path_entry
     ok "完全に撤去しました。既定アカウントの認証はそのままです。"
     printf '   %s\n' "${DIM}PATH の変更を今のシェルに反映するには: exec ${SHELL:-zsh} -l${RESET}"
   else
