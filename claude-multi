@@ -48,6 +48,8 @@ ROOT="${CLAUDE_MULTI_ROOT:-${HOME}/.claude-homes}"           # 追加アカウ�
 BIN_DIR="${CLAUDE_MULTI_BIN:-${HOME}/bin}"                   # コマンドの設置先
 CORE_PATH="${BIN_DIR}/${CORE_NAME}"
 SENTINEL=".multi-authed"                                     # ログイン済みマーカー
+TOKEN_FILE=".oauth-token"                                    # 長期トークン（claude setup-token）の保存先
+TOKEN_DAYS=365                                               # setup-token の有効期間（日）
 
 # 追加アカウントでも共有したい設定。symlink なので片方を編集すれば全部に効く。
 # WHY: これらは「アカウントの持ち物」ではなく「使う人の持ち物」なので共有してよい。
@@ -97,8 +99,9 @@ preflight() {
 
   # WHY: これらがあると Claude Code は保存済み資格情報より環境変数を優先する。
   #      専用ディレクトリでログインしても効かないので、症状が出る前に警告する。
+  #      CLAUDE_CODE_OAUTH_TOKEN はラッパーがアカウントごとに差し替える（または外す）ので対象外。
   local v val
-  for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
+  for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN; do
     eval "val=\${$v:-}"
     if [ -n "$val" ]; then
       warn "$v が設定されています。Claude Code は保存済みの認証よりこちらを優先するため、"
@@ -106,6 +109,40 @@ preflight() {
     fi
   done
   return 0
+}
+
+# ---------------------------------------------------------------- 長期トークン
+
+token_path() { printf '%s\n' "$1/${TOKEN_FILE}"; }
+has_token() { [ -s "$(token_path "$1")" ]; }
+
+# そのアカウントの長期トークンを環境変数に載せる。無ければ外す。
+# WHY: 親シェルの CLAUDE_CODE_OAUTH_TOKEN（既定アカウント用など）を引き継ぐと、
+#      CLAUDE_CONFIG_DIR を分けても別アカウントとして動いてしまう。
+load_token_env() {
+  if has_token "$1"; then
+    CLAUDE_CODE_OAUTH_TOKEN="$(tr -d '[:space:]' < "$(token_path "$1")")"
+    export CLAUDE_CODE_OAUTH_TOKEN
+  else
+    unset CLAUDE_CODE_OAUTH_TOKEN
+  fi
+}
+
+file_mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+
+# トークンの期限（作成日 + TOKEN_DAYS）を YYYY-MM-DD で返す
+token_expiry() {
+  local t; t=$(( $(file_mtime "$(token_path "$1")") + TOKEN_DAYS * 86400 ))
+  date -r "$t" +%Y-%m-%d 2>/dev/null || date -d "@$t" +%Y-%m-%d 2>/dev/null || echo "?"
+}
+
+save_token() {
+  local home="$1" token="$2" dst tmp
+  dst="$(token_path "$home")"
+  tmp="$(umask 077; mktemp "${home}/.oauth-token.XXXXXX")"
+  printf '%s\n' "$token" > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$dst"
 }
 
 # ---------------------------------------------------------------- 認証状態の取得
@@ -121,7 +158,7 @@ auth_json() {
     ( unset CLAUDE_CONFIG_DIR; claude auth status --json 2>&1 ) || true
   else
     [ -d "$1" ] || { printf '%s\n' '{"loggedIn": false, "notSetUp": true}'; return 0; }
-    ( CLAUDE_CONFIG_DIR="$1" claude auth status --json 2>&1 ) || true
+    ( export CLAUDE_CONFIG_DIR="$1"; load_token_env "$1"; claude auth status --json 2>&1 ) || true
   fi
 }
 
@@ -138,6 +175,10 @@ status_line() {
     *'"loggedIn": true'*|*'"loggedIn":true'*) ;;
     *)                   printf '%s\n' "未ログイン"; return 0 ;;
   esac
+  if [ $# -gt 0 ] && has_token "$1"; then
+    printf '%s\n' "ログイン済み  長期トークン（$(token_expiry "$1") まで）"
+    return 0
+  fi
   email="$(json_field "$json" email)"
   sub="$(json_field "$json" subscriptionType)"
   [ -z "$sub" ] && sub="$(json_field "$json" authMethod)"
@@ -319,15 +360,25 @@ setup_home() {
   return 0
 }
 
+# 既定は長期トークン（claude setup-token、1 年有効）。--session / --console / --sso のときは従来のログイン。
+# WHY: 通常のログインは数週間で再ログインが要り、SSH や launchd からは Keychain が
+#      ロックされていて読めないことがある。長期トークンはファイルに置くので、
+#      サーバーや定期実行でも 1 年間そのまま動く。
 do_login() {
   local home="$1"; shift
   local before after
   # WHY: 「既定アカウントを壊していない」を主張ではなく実測で示す
   before="$(main_identity)"
 
-  info "ブラウザが開きます。${BOLD}このコマンド用のアカウント${RESET}でサインインしてください。"
-  info "${DIM}設定ディレクトリ: ${home}（既定の ~/.claude には触りません）${RESET}"
-  CLAUDE_CONFIG_DIR="$home" claude auth login ${1+"$@"}
+  if [ "${LOGIN_MODE:-token}" = "token" ]; then
+    login_with_token "$home"
+  else
+    info "ブラウザが開きます。${BOLD}このコマンド用のアカウント${RESET}でサインインしてください。"
+    info "${DIM}設定ディレクトリ: ${home}（既定の ~/.claude には触りません）${RESET}"
+    ( unset CLAUDE_CODE_OAUTH_TOKEN; CLAUDE_CONFIG_DIR="$home" claude auth login ${1+"$@"} )
+    # 古い長期トークンが残っていると、そちらが優先されてしまう
+    rm -f "$(token_path "$home")"
+  fi
 
   after="$(main_identity)"
   if [ "$before" != "$after" ]; then
@@ -337,6 +388,46 @@ do_login() {
   fi
   : > "${home}/${SENTINEL}"
   return 0
+}
+
+login_with_token() {
+  local home="$1" token json
+  [ -t 0 ] || die "長期トークンの作成には対話端末が必要です（SSH なら ssh -t で接続してください）。"
+  info "長期トークン（1 年有効）を作成します。${BOLD}このコマンド用のアカウント${RESET}で認証してください。"
+  info "${DIM}ブラウザが開かないときは、表示される URL を手元のブラウザで開き、コードを貼り付けます。${RESET}"
+  ( unset CLAUDE_CODE_OAUTH_TOKEN; CLAUDE_CONFIG_DIR="$home" claude setup-token ) \
+    || die "claude setup-token が失敗しました。"
+
+  printf '\n%s' "${BOLD}表示されたトークン（sk-ant-oat…）を貼り付けて Enter${RESET}（画面には出ません）: "
+  IFS= read -rs token; printf '\n'
+  token="$(printf '%s' "$token" | tr -d '[:space:]')"
+  case "$token" in
+    sk-ant-oat*) ;;
+    "") die "トークンが空です。${CORE_NAME} login でやり直してください。" ;;
+    *)  die "sk-ant-oat で始まるトークンではありません。${CORE_NAME} login でやり直してください。" ;;
+  esac
+  save_token "$home" "$token"
+
+  # WHY: claude auth status はトークンの中身を検証せず、偽のトークンでも loggedIn: true を返す。
+  #      本当に使えるかは、いちばん軽いモデルに短い依頼を 1 回送って確かめるしかない。
+  info "トークンを確認しています…"
+  if verify_token "$home"; then
+    ok "長期トークンを保存しました（$(token_expiry "$home") まで有効）: $(token_path "$home")"
+  else
+    rm -f "$(token_path "$home")"
+    die "保存したトークンで Claude を呼べませんでした。${CORE_NAME} login でやり直してください。"
+  fi
+}
+
+verify_token() {
+  local home="$1" out
+  # 作業ディレクトリに依存しないよう、設定ディレクトリの中で実行する
+  out="$(cd "$home" && export CLAUDE_CONFIG_DIR="$home" && load_token_env "$home" \
+    && perl -e 'alarm shift; exec @ARGV' 120 claude -p --model haiku "OK とだけ返して" < /dev/null 2>&1)" || true
+  case "$out" in
+    *"Failed to authenticate"*|*"401"*|*"invalid"*|"") return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 ensure_home() {
@@ -422,7 +513,7 @@ cmd_delete() {
   # WHY: ディレクトリを消すだけでは Keychain のエントリとサーバー側の
   #      セッションが残る。先に正規のログアウトを通す。
   if [ -d "$home" ]; then
-    CLAUDE_CONFIG_DIR="$home" claude auth logout >/dev/null 2>&1 || true
+    ( unset CLAUDE_CODE_OAUTH_TOKEN; CLAUDE_CONFIG_DIR="$home" claude auth logout >/dev/null 2>&1 ) || true
     info "ログアウトしました（Keychain エントリも削除）。"
   fi
 
@@ -478,7 +569,11 @@ cmd_logout() {
   local name="${1:-}" home
   require_registered "$name"
   home="$(home_of "$name")"
-  CLAUDE_CONFIG_DIR="$home" claude auth logout
+  ( unset CLAUDE_CODE_OAUTH_TOKEN; CLAUDE_CONFIG_DIR="$home" claude auth logout ) || true
+  if has_token "$home"; then
+    rm -f "$(token_path "$home")"
+    info "長期トークンのファイルを削除しました。トークン自体は claude.ai の設定から無効にできます。"
+  fi
   rm -f "${home}/${SENTINEL}"
   ok "'${name}' だけログアウトしました。既定アカウントは無傷です。"
 }
@@ -497,19 +592,20 @@ ${BOLD}${CORE_NAME}${RESET} — Claude Code CLI を複数アカウントで併�
 
 ${BOLD}管理コマンド${RESET}
   ${BOLD}${CORE_NAME} all${RESET}                 登録済みコマンドとログイン状態の一覧
-  ${BOLD}${CORE_NAME} add <名前>${RESET}          アカウント用コマンドを作成しブラウザ認証を起動
+  ${BOLD}${CORE_NAME} add <名前>${RESET}          アカウント用コマンドを作成し、長期トークンで認証
                                  例: add claudeb / add claudec / add clauded
   ${BOLD}${CORE_NAME} delete <名前>${RESET}       コマンド・設定ディレクトリ・PATH 追記を撤去
-  ${BOLD}${CORE_NAME} login <名前>${RESET}        そのアカウントでログインし直す
+  ${BOLD}${CORE_NAME} login <名前>${RESET}        そのアカウントでログインし直す（長期トークンを作り直す）
   ${BOLD}${CORE_NAME} logout <名前>${RESET}       そのアカウントだけログアウト
   ${BOLD}${CORE_NAME} which <名前>${RESET}        そのアカウントの CLAUDE_CONFIG_DIR を表示
   ${BOLD}${CORE_NAME} help${RESET}                このヘルプ
 
 ${BOLD}オプション${RESET}（管理コマンドに付けられる。位置は任意）
   ${BOLD}--yes${RESET}        delete の確認プロンプトを省略する
-  ${BOLD}--no-login${RESET}   add でブラウザ認証を行わない（あとで login で認証する）
-  ${BOLD}--console${RESET}    Claude サブスクではなく Anthropic Console（従量課金）で認証する
-  ${BOLD}--sso${RESET}        SSO ログインフローを強制する
+  ${BOLD}--no-login${RESET}   add で認証を行わない（あとで login で認証する）
+  ${BOLD}--session${RESET}    長期トークンではなく通常のログイン（claude auth login）を使う
+  ${BOLD}--console${RESET}    Claude サブスクではなく Anthropic Console（従量課金）で認証する（--session を含む）
+  ${BOLD}--sso${RESET}        SSO ログインフローを強制する（--session を含む）
   ${BOLD}--no-exec${RESET}    add の最後にシェルを起動し直さない
 
 ${BOLD}作成したコマンド${RESET}（例: claudeb）
@@ -527,21 +623,25 @@ ${BOLD}仕組み${RESET}
   Claude Code は Keychain のエントリ名を設定ディレクトリの sha256 で名前空間化するため、
   認証が完全に独立する。既定の ~/.claude はどのコマンドからも触られない。
   CLAUDE.md / commands / agents / skills は symlink で共有し、settings.json は初回コピー。
+  既定の認証は長期トークン（claude setup-token、1 年有効）。<設定ディレクトリ>/${TOKEN_FILE}
+  （権限 600）に置き、ラッパーが CLAUDE_CODE_OAUTH_TOKEN として渡す。Keychain を使わないので、
+  SSH や launchd からでも動く。
 EOF
 }
 
 # ---------------------------------------------------------------- 入口
 
 # 共通オプションを先に抜き取る（位置に依存させない）
-ASSUME_YES=0; NO_LOGIN=0; NO_EXEC=0; LOGIN_OPTS=""
+ASSUME_YES=0; NO_LOGIN=0; NO_EXEC=0; LOGIN_OPTS=""; LOGIN_MODE="token"
 NEW_ARGS=()
 for a in ${1+"$@"}; do
   case "$a" in
     --yes|-y)   ASSUME_YES=1 ;;
     --no-login) NO_LOGIN=1 ;;
     --no-exec)  NO_EXEC=1 ;;
-    --console)  LOGIN_OPTS="${LOGIN_OPTS} --console" ;;
-    --sso)      LOGIN_OPTS="${LOGIN_OPTS} --sso" ;;
+    --session)  LOGIN_MODE="session" ;;
+    --console)  LOGIN_OPTS="${LOGIN_OPTS} --console"; LOGIN_MODE="session" ;;
+    --sso)      LOGIN_OPTS="${LOGIN_OPTS} --sso"; LOGIN_MODE="session" ;;
     *)          NEW_ARGS[${#NEW_ARGS[@]}]="$a" ;;
   esac
 done
@@ -583,4 +683,5 @@ if [ ! -f "${HOME_DIR}/${SENTINEL}" ]; then
   esac
 fi
 
+load_token_env "$HOME_DIR"
 exec env CLAUDE_CONFIG_DIR="$HOME_DIR" claude ${1+"$@"}

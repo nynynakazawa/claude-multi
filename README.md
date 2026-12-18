@@ -20,7 +20,7 @@ Claude Code の認証は既定で 1 つだけです。macOS では Keychain の 
 curl -fsSL https://raw.githubusercontent.com/nynynakazawa/claude-multi/main/claude-multi -o /tmp/claude-multi && bash /tmp/claude-multi add claudeb
 ```
 
-ダウンロードから PATH 設定、ブラウザ認証までこの 1 コマンドで完了します。認証画面では、今使っているのとは別のアカウントでサインインしてください。
+ダウンロードから PATH 設定、認証までこの 1 コマンドで完了します。認証画面では、今使っているのとは別のアカウントでサインインしてください。認証は既定で長期トークン（1 年有効）になります（[認証](#認証)）。
 
 ## 使い方
 
@@ -62,6 +62,24 @@ wait
 同じファイルや同じ作業ツリーを触るタスクは直列にする。
 ```
 
+## 認証
+
+既定では、`claude setup-token` で作る長期トークン（1 年有効）を使います。
+
+1. `add` または `login` を実行すると `claude setup-token` が起動します。ブラウザで、そのコマンド用のアカウントで認証してください。ブラウザが開かない環境（SSH 先など）では、表示される URL を手元のブラウザで開き、コードを貼り付けます。
+2. 表示されたトークン（`sk-ant-oat…`）を、続けて出るプロンプトに貼り付けます。画面には表示されません。
+3. トークンは `~/.claude-homes/<名前>/.oauth-token`（権限 600）に保存され、Haiku に短い依頼を 1 回送って使えることを確かめます。
+
+ラッパーは起動のたびにこのファイルを読み、`CLAUDE_CODE_OAUTH_TOKEN` として `claude` に渡します。Keychain を使わないので、SSH や launchd、cron からでもそのまま動きます。通常のログインのように数週間で切れることもありません。
+
+`claude-multi all` には期限（保存した日から 1 年）が出ます。期限が近づいたら `claude-multi login <名前>` で作り直してください。
+
+従来のログイン（`claude auth login`）を使うときは `--session` を付けます。`--console` と `--sso` も従来のログインになります。
+
+```bash
+claude-multi add claudeb --session
+```
+
 ## コマンド
 
 ### 管理コマンド
@@ -69,7 +87,7 @@ wait
 | コマンド | 説明 |
 |---|---|
 | `claude-multi all` | 登録済みコマンドとログイン状態の一覧 |
-| `claude-multi add <名前>` | コマンドを作成し、ブラウザ認証を実行 |
+| `claude-multi add <名前>` | コマンドを作成し、長期トークンで認証 |
 | `claude-multi delete <名前>` | コマンド・設定ディレクトリ・PATH 追記を撤去 |
 | `claude-multi login <名前>` | ログインし直す |
 | `claude-multi logout <名前>` | そのアカウントだけログアウト |
@@ -86,8 +104,9 @@ wait
 |---|---|
 | `--yes` / `-y` | `delete` の確認プロンプトを省略 |
 | `--no-login` | `add` で認証をスキップ（あとで `login` する） |
-| `--console` | Claude サブスクではなく Anthropic Console で認証 |
-| `--sso` | SSO ログインフローを強制 |
+| `--session` | 長期トークンではなく通常のログイン（`claude auth login`）を使う |
+| `--console` | Claude サブスクではなく Anthropic Console で認証（通常のログインになる） |
+| `--sso` | SSO ログインフローを強制（通常のログインになる） |
 | `--no-exec` | `add` の最後にシェルを起動し直さない |
 
 ### 環境変数
@@ -128,7 +147,9 @@ $ CLAUDE_CONFIG_DIR=/tmp/empty claude auth status --json
 ## 注意点
 
 - `CLAUDE_CONFIG_DIR` に既定値と同じ `~/.claude` を明示設定しないでください。判定はパスの内容ではなく変数が設定されているかどうかなので、未設定のときとは別の Keychain 名前空間になり未ログイン扱いになります
-- `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` が設定されていると保存済みの認証より優先されるため、追加アカウントのログインが無視されます。起動時に警告が出ます
+- `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` が設定されていると保存済みの認証より優先されるため、追加アカウントのログインが無視されます。起動時に警告が出ます
+- `CLAUDE_CODE_OAUTH_TOKEN` はラッパーが差し替えます。長期トークンがあるアカウントではそのトークンを、無いアカウントでは変数を外してから `claude` を起動するので、既定アカウント用にシェルで設定していても混ざりません
+- 長期トークンは平文のファイルです。権限 600 で保存しますが、バックアップや同期の対象から外してください。漏れたときは claude.ai の設定から無効にできます
 - 同じアカウントで大量に並列実行するとレート制限に当たります。並列度はアカウント数までを目安に
 - 対応シェルは zsh / bash です。それ以外は PATH の追記を手動で行うよう案内が出ます
 
