@@ -128,7 +128,8 @@ load_token_env() {
   fi
 }
 
-file_mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+# WHY: GNU stat の -f はファイルシステムの情報を出して成功してしまうので、GNU 形式を先に試す
+file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
 
 # トークンの期限（作成日 + TOKEN_DAYS）を YYYY-MM-DD で返す
 token_expiry() {
@@ -418,24 +419,27 @@ login_with_token() {
     "") die "トークンが空です。${CORE_NAME} login でやり直してください。" ;;
     *)  die "sk-ant-oat で始まるトークンではありません。${CORE_NAME} login でやり直してください。" ;;
   esac
-  save_token "$home" "$token"
-
   # WHY: claude auth status はトークンの中身を検証せず、偽のトークンでも loggedIn: true を返す。
   #      本当に使えるかは、いちばん軽いモデルに短い依頼を 1 回送って確かめるしかない。
+  #      確かめてから保存する。先に上書きすると、作り直しに失敗したとき動いていたトークンまで失う。
   info "トークンを確認しています…"
-  if verify_token "$home"; then
+  if verify_token "$home" "$token"; then
+    save_token "$home" "$token"
     ok "長期トークンを保存しました（$(token_expiry "$home") まで有効）: $(token_path "$home")"
   else
-    rm -f "$(token_path "$home")"
-    die "保存したトークンで Claude を呼べませんでした。${CORE_NAME} login でやり直してください。"
+    die "このトークンで Claude を呼べませんでした。保存済みのトークンはそのままです。${CORE_NAME} login でやり直してください。"
   fi
 }
 
 verify_token() {
-  local home="$1" out
-  # 作業ディレクトリに依存しないよう、設定ディレクトリの中で実行する
-  out="$(cd "$home" && export CLAUDE_CONFIG_DIR="$home" && load_token_env "$home" \
-    && perl -e 'alarm shift; exec @ARGV' 120 claude -p --model haiku "OK とだけ返して" < /dev/null 2>&1)" || true
+  local home="$1" token="$2" out rc=0
+  home="$(abspath "$home")"
+  # 作業ディレクトリに依存しないよう、設定ディレクトリの中で実行する。
+  # 環境の API キーで成功してしまわないよう、ほかの認証の変数は外す。
+  out="$(cd "$home" && unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN \
+    && CLAUDE_CONFIG_DIR="$home" CLAUDE_CODE_OAUTH_TOKEN="$token" \
+       perl -e 'alarm shift; exec @ARGV' 120 claude -p --model haiku "OK とだけ返して" < /dev/null 2>&1)" || rc=$?
+  [ "$rc" -eq 0 ] || return 1
   case "$out" in
     *"Failed to authenticate"*|*"401"*|*"invalid"*|"") return 1 ;;
     *) return 0 ;;
