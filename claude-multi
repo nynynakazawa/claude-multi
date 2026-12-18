@@ -186,7 +186,19 @@ status_line() {
 }
 
 # 既定アカウントの識別子。ログイン前後の比較に使う。
-main_identity() { json_field "$(auth_json)" email; }
+# WHY: 長期トークン（CLAUDE_CODE_OAUTH_TOKEN）での認証はメールを返さないので、
+#      メールが無ければ認証方式で代用する。空だと「未ログイン」と誤って表示してしまう。
+main_identity() {
+  local json id
+  json="$(auth_json)"
+  case "$json" in
+    *'"loggedIn": true'*|*'"loggedIn":true'*) ;;
+    *) return 0 ;;
+  esac
+  id="$(json_field "$json" email)"
+  [ -n "$id" ] || id="$(json_field "$json" authMethod)"
+  printf '%s\n' "${id:-ログイン済み}"
+}
 
 # ---------------------------------------------------------------- 一覧
 
